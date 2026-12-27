@@ -55,11 +55,33 @@ pub enum Place {
     Body(usize),
 }
 
+/// Synchronise gliding pill highlights (`pills`) inside `host`.
+fn sync_pills(cx: &Cx, host: &ContainerVisual, area: (f32, f32), pills: &mut Vec<Frame>, target: &[(Rect, f32)], time: Duration) -> Result<()> {
+    let kids = host.Children()?;
+    while pills.len() > target.len() {
+        if let Some(f) = pills.pop() {
+            kids.Remove(&f.visual)?;
+        }
+    }
+    while pills.len() < target.len() {
+        let f = Frame::new(cx.gfx, area, 0.0, cx.st.pal.raised)?;
+        kids.InsertAtTop(&f.visual)?;
+        pills.push(f);
+    }
+    let k = cx.scale;
+    for (f, (r, q)) in pills.iter().zip(target) {
+        f.go(px(*r, k), *q * k, cx.motion.follow(), time)?;
+    }
+    Ok(())
+}
+
 /// The scrolled part. It is painted in strips, and only the ones near the view exist.
 struct Body {
     clip: ContainerVisual,
     scroller: ContainerVisual,
+    pill_host: ContainerVisual,
     strips: BTreeMap<i32, Layer>,
+    pills: Vec<Frame>,
     hover: Frame,
     ring: Option<Frame>,
     focus: Option<Frame>,
@@ -82,6 +104,9 @@ impl Body {
         clip.SetClip(&c.CreateInsetClip()?)?;
         let scroller = c.CreateContainerVisual()?;
         clip.Children()?.InsertAtTop(&scroller)?;
+        let pill_host = c.CreateContainerVisual()?;
+        pill_host.SetSize(Vector2 { X: a.w, Y: total * k })?;
+        scroller.Children()?.InsertAtBottom(&pill_host)?;
         let hover = Frame::new(cx.gfx, (a.w, total * k), 0.0, cx.st.pal.glow)?;
         scroller.Children()?.InsertAtTop(&hover.visual)?;
         let thumb = c.CreateSpriteVisual()?;
@@ -89,7 +114,7 @@ impl Body {
         thumb.SetOpacity(0.0)?;
         clip.Children()?.InsertAtTop(&thumb)?;
         host.Children()?.InsertAtTop(&clip)?;
-        Ok(Body { clip, scroller, strips: BTreeMap::new(), hover, ring: None, focus: None, caret: None, thumb, area, total, scroll: 0.0, out: Out::default() })
+        Ok(Body { clip, scroller, pill_host, strips: BTreeMap::new(), pills: vec![], hover, ring: None, focus: None, caret: None, thumb, area, total, scroll: 0.0, out: Out::default() })
     }
     fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
         let k = cx.scale;
@@ -129,9 +154,10 @@ impl Body {
                 if self.limit() > 0.0 {
                     soft_edges(cx.gfx, l, &self.scroller.cast()?, top, self.area.h * k, self.total * k, 26.0 * k)?;
                 }
-                kids.InsertAtBottom(&l.visual)?;
+                kids.InsertAbove(&l.visual, &self.pill_host)?;
             }
         }
+        sync_pills(cx, &self.pill_host, (self.area.w * k, self.total * k), &mut self.pills, &self.out.pills, Duration::ZERO)?;
         match self.out.ring {
             Some((r, q)) => {
                 if self.ring.is_none() {
@@ -239,10 +265,13 @@ pub const STEP: f32 = 6.0;
 /// same chrome keeps this page and cross-fades only the list.
 pub struct Page {
     root: ContainerVisual,
+    stage: ContainerVisual,
+    pill_host: ContainerVisual,
     above: ContainerVisual,
     chrome: Layer,
     size: Rect,
     body: Option<Body>,
+    pills: Vec<Frame>,
     hover: Option<Frame>,
     ring: Option<Frame>,
     focus: Option<Frame>,
@@ -261,17 +290,22 @@ pub struct Page {
 impl Page {
     fn new(cx: &Cx, glass: &Glass) -> Result<Page> {
         let c = &cx.gfx.compositor;
-        let (root, above) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?);
+        let (root, stage, pill_host, above) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?, c.CreateContainerVisual()?, c.CreateContainerVisual()?);
         let chrome = cx.gfx.layer()?;
-        root.Children()?.InsertAtTop(&chrome.visual)?;
+        stage.Children()?.InsertAtTop(&pill_host)?;
+        stage.Children()?.InsertAtTop(&chrome.visual)?;
+        root.Children()?.InsertAtTop(&stage)?;
         glass.content.Children()?.InsertAtTop(&root)?;
         glass.above.Children()?.InsertAtTop(&above)?;
         Ok(Page {
             root,
+            stage,
+            pill_host,
             above,
             chrome,
             size: Rect::default(),
             body: None,
+            pills: vec![],
             hover: None,
             ring: None,
             focus: None,
@@ -288,27 +322,37 @@ impl Page {
 
     fn drop_part(&self, v: &impl Interface) {
         if let Ok(v) = v.cast::<Visual>() {
-            let _ = self.root.Children().and_then(|c| c.Remove(&v));
+            let _ = self.stage.Children().and_then(|c| c.Remove(&v));
         }
     }
 
-    /// The list that was there fades out under the new one, then goes.
-    fn retire(&mut self, cx: &Cx, old: Body) -> Result<()> {
+    /// The list that was there fades (and optionally slides) out under the new one, then goes.
+    fn retire(&mut self, cx: &Cx, old: Body, shift: (f32, f32)) -> Result<()> {
         let out = cx.motion.content_out();
+        if !out.is_zero() {
+            if shift.0 != 0.0 {
+                go(&old.scroller, h!("Offset.X"), None, -shift.0, cx.motion.panel(), Duration::ZERO)?;
+            }
+            if shift.1 != 0.0 {
+                go(&old.scroller, h!("Offset.Y"), None, -(old.scroll * cx.scale).round() - shift.1, cx.motion.panel(), Duration::ZERO)?;
+            }
+        }
         fade(&old.clip, None, 0.0, out, Duration::ZERO)?;
-        self.gone.push((self.root.clone(), old.clip.cast()?, Instant::now() + out));
+        self.gone.push((self.stage.clone(), old.clip.cast()?, Instant::now() + out));
         Ok(())
     }
 
     /// `at`: the glass' target in units of the interface. `swap`: another list under the same
-    /// chrome, so the list cross-fades and starts at its top, however alike the two lists are.
-    fn paint(&mut self, cx: &Cx, glass: &Glass, w: &What, at: Rect, swap: bool) -> Result<()> {
+    /// chrome, so the list cross-fades (and slides by `shift`) and starts at its top.
+    fn paint(&mut self, cx: &Cx, glass: &Glass, w: &What, at: Rect, swap: bool, shift: (f32, f32)) -> Result<()> {
         let k = cx.scale;
         let p = px(at, k);
         if (p.w, p.h) != (self.size.w, self.size.h) {
             self.size = p;
             glass.pin(&self.root, p.w, p.h)?;
             glass.pin(&self.above, p.w, p.h)?;
+            self.stage.SetSize(Vector2 { X: p.w, Y: p.h })?;
+            self.pill_host.SetSize(Vector2 { X: p.w, Y: p.h })?;
             // These are as large as the page.
             for f in [self.hover.take(), self.ring.take(), self.focus.take()].into_iter().flatten() {
                 self.drop_part(&f.visual);
@@ -327,12 +371,21 @@ impl Page {
             Some((area, total)) => {
                 if swap || self.body.as_ref().is_none_or(|b| b.area != area || b.total != total) {
                     let was = self.body.take();
-                    let mut b = Body::new(cx, &self.root, area, total)?;
+                    let mut b = Body::new(cx, &self.stage, area, total)?;
                     if swap {
                         b.scroll = 0.0;
-                        fade(&b.clip, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
+                        let into = cx.motion.content_in();
+                        fade(&b.clip, Some(0.0), 1.0, into, Duration::ZERO)?;
+                        if !into.is_zero() {
+                            if shift.0 != 0.0 {
+                                go(&b.scroller, h!("Offset.X"), Some(shift.0), 0.0, cx.motion.panel(), Duration::ZERO)?;
+                            }
+                            if shift.1 != 0.0 {
+                                go(&b.scroller, h!("Offset.Y"), Some(shift.1), 0.0, cx.motion.panel(), Duration::ZERO)?;
+                            }
+                        }
                         if let Some(old) = was {
-                            self.retire(cx, old)?;
+                            self.retire(cx, old, shift)?;
                         }
                     } else if let Some(old) = was {
                         self.drop_part(&old.clip);
@@ -348,7 +401,7 @@ impl Page {
             None => {
                 if let Some(b) = self.body.take() {
                     if swap {
-                        self.retire(cx, b)?;
+                        self.retire(cx, b, shift)?;
                     } else {
                         self.drop_part(&b.clip);
                     }
@@ -364,8 +417,9 @@ impl Page {
     }
 
     fn parts(&mut self, cx: &Cx) -> Result<()> {
-        let (k, pal, kids) = (cx.scale, &cx.st.pal, self.root.Children()?);
+        let (k, pal, kids) = (cx.scale, &cx.st.pal, self.stage.Children()?);
         let area = (self.size.w, self.size.h);
+        sync_pills(cx, &self.pill_host, area, &mut self.pills, &self.out.pills, Duration::ZERO)?;
         match self.out.ring {
             Some((r, q)) => {
                 if self.ring.is_none() {
@@ -601,7 +655,7 @@ impl Page {
         // Above what is painted, below what moves.
         let (host, above, x, y): (_, Visual, _, _) = match (p, &self.body) {
             (Place::Body(_), Some(b)) => (b.scroller.clone(), b.hover.visual.cast()?, x - b.area.x, y - b.area.y + b.scroll),
-            _ => (self.root.clone(), self.chrome.visual.cast()?, x, y),
+            _ => (self.stage.clone(), self.chrome.visual.cast()?, x, y),
         };
         let v = play::bloom(cx.gfx, px(r, k), q * k, (x * k, y * k), light, time)?;
         host.Children()?.InsertAbove(&v, &above)?;
@@ -682,7 +736,7 @@ impl Page {
             Some((Place::Chrome(_), r, q)) => {
                 if self.hover.is_none() {
                     let f = Frame::new(cx.gfx, (self.size.w, self.size.h), 0.0, cx.st.pal.glow)?;
-                    self.root.Children()?.InsertAbove(&f.visual, &self.chrome.visual)?;
+                    self.stage.Children()?.InsertAbove(&f.visual, &self.chrome.visual)?;
                     self.hover = Some(f);
                 }
                 let f = self.hover.as_ref().unwrap();
@@ -723,7 +777,7 @@ impl Page {
             Place::Chrome(_) => {
                 if self.focus.is_none() {
                     let f = make(self.size.w, self.size.h)?;
-                    self.root.Children()?.InsertAtTop(&f.visual)?;
+                    self.stage.Children()?.InsertAtTop(&f.visual)?;
                     self.focus = Some(f);
                 }
                 self.focus.as_ref().unwrap().go(px(r, k), q * k, None, Duration::ZERO)
@@ -757,7 +811,10 @@ impl Page {
         }
     }
 
-    fn leave(&self, time: Duration) -> Result<()> {
+    fn leave(&self, cx: &Cx, time: Duration, shift_x: f32) -> Result<()> {
+        if shift_x != 0.0 && !time.is_zero() {
+            go(&self.stage, h!("Offset.X"), None, -shift_x, cx.motion.panel(), Duration::ZERO)?;
+        }
         fade(&self.root, None, 0.0, time, Duration::ZERO)?;
         fade(&self.above, None, 0.0, time, Duration::ZERO)
     }
@@ -800,7 +857,7 @@ impl Surface {
         glass.set_anchor(anchor.0, anchor.1)?;
         let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
         s.glass.move_to(s.shape(cx, r), None)?;
-        s.page.paint(cx, &s.glass, what, r, false)?;
+        s.page.paint(cx, &s.glass, what, r, false, (0.0, 0.0))?;
         Ok(s)
     }
     fn shape(&self, cx: &Cx, r: Rect) -> Shape {
@@ -814,13 +871,15 @@ impl Surface {
         if change == views::Change::InPlace && other && !views::flows(&self.what, what) {
             change = views::Change::Page;
         }
+        let dir = views::direction(&self.key, &key);
         self.what = what.clone();
         let sized = (px(r, cx.scale).w, px(r, cx.scale).h) != (self.page.size.w, self.page.size.h);
         if change == views::Change::Content {
-            // The chrome is painted again where it stands; only the list cross-fades.
+            // The chrome is painted again where it stands; only the list slides and cross-fades.
+            let shift = if matches!(what, What::Settings(_)) { (0.0, 18.0 * cx.scale * dir as f32) } else { (32.0 * cx.scale * dir as f32, 0.0) };
             self.key = key;
             self.swapped = true;
-            self.page.paint(cx, &self.glass, what, r, true)?;
+            self.page.paint(cx, &self.glass, what, r, true, shift)?;
         } else if change == views::Change::Page {
             self.key = key;
             let ring = self.page.ring.as_ref().and_then(|f| f.at());
@@ -829,15 +888,21 @@ impl Surface {
             if let Some(at) = ring {
                 let f = Frame::new(cx.gfx, (px(r, cx.scale).w, px(r, cx.scale).h), (2.0 * cx.scale).round(), cx.st.pal.accent)?;
                 f.go(at, 12.0 * cx.scale, None, Duration::ZERO)?;
-                next.root.Children()?.InsertAtTop(&f.visual)?;
+                next.stage.Children()?.InsertAtTop(&f.visual)?;
                 next.size = px(r, cx.scale);
                 self.glass.pin(&next.root, next.size.w, next.size.h)?;
                 self.glass.pin(&next.above, next.size.w, next.size.h)?;
+                next.stage.SetSize(Vector2 { X: next.size.w, Y: next.size.h })?;
+                next.pill_host.SetSize(Vector2 { X: next.size.w, Y: next.size.h })?;
                 next.ring = Some(f);
             }
-            next.paint(cx, &self.glass, what, r, false)?;
+            next.paint(cx, &self.glass, what, r, false, (0.0, 0.0))?;
             let (out, into) = (cx.motion.content_out(), cx.motion.content_in());
+            let shift_x = 34.0 * cx.scale * dir as f32;
             if !into.is_zero() {
+                if shift_x != 0.0 {
+                    go(&next.stage, h!("Offset.X"), Some(shift_x), 0.0, cx.motion.panel(), Duration::ZERO)?;
+                }
                 let (ax, ay) = self.glass.anchor();
                 for v in [&next.root, &next.above] {
                     fade(v, Some(0.0), 1.0, into, out.mul_f32(0.5))?;
@@ -847,10 +912,10 @@ impl Surface {
                 }
             }
             let was = std::mem::replace(&mut self.page, next);
-            was.leave(out)?;
+            was.leave(cx, out, shift_x)?;
             self.old.push((was, Instant::now() + out));
         } else if sized || other || dirty & views::topics(what) != 0 {
-            self.page.paint(cx, &self.glass, what, r, false)?;
+            self.page.paint(cx, &self.glass, what, r, false, (0.0, 0.0))?;
         }
         self.rect = r;
         self.glass.move_to(self.shape(cx, r), spring)
@@ -862,7 +927,7 @@ impl Surface {
             p.remove(&self.glass);
         }
         let mut next = Page::new(cx, &self.glass)?;
-        next.paint(cx, &self.glass, &self.what, self.rect, false)?;
+        next.paint(cx, &self.glass, &self.what, self.rect, false, (0.0, 0.0))?;
         if let (Some(b), Some(old)) = (&mut next.body, &self.page.body) {
             b.resume(cx, &self.what, old.scroll)?;
         }

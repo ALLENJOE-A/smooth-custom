@@ -107,6 +107,12 @@ pub fn topics(w: &What) -> u32 {
 pub struct Key {
     shell: String,
     content: String,
+    rank: i32,
+}
+
+/// Direction of a tab or sub-page change (`-1`, `0`, or `+1`).
+pub fn direction(old: &Key, new: &Key) -> i32 {
+    (new.rank - old.rank).signum()
 }
 
 /// How much of a surface a change replaces.
@@ -132,7 +138,7 @@ pub fn change(old: &Key, new: &Key) -> Change {
 
 pub fn key(st: &State, w: &What) -> Key {
     use smooth_core::config::Island as I;
-    let (shell, content) = match w {
+    let (shell, content, rank) = match w {
         What::Island(I::Pill) => (
             match st.pill() {
                 Pill::Media => format!("m{}", st.track.as_ref().map_or("", |t| t.title.as_str())),
@@ -141,17 +147,28 @@ pub fn key(st: &State, w: &What) -> Key {
                 p => format!("{p:?}"),
             },
             String::new(),
+            0,
         ),
-        What::Island(i) => (format!("{i:?}"), String::new()),
-        What::Home => ("home".into(), format!("{:?}", st.tab)),
-        What::Clips => ("clips".into(), format!("{:?}", st.sort)),
+        What::Island(i) => (format!("{i:?}"), String::new(), 0),
+        What::Home => (
+            "home".into(),
+            format!("{:?}", st.tab),
+            match st.tab {
+                Tab::Stash => 0,
+                Tab::Todo => 1,
+                Tab::Notes => 2,
+            },
+        ),
+        What::Clips => ("clips".into(), format!("{:?}", st.sort), smooth_core::stash::Sort::ALL.iter().position(|s| *s == st.sort).unwrap_or(0) as i32),
         // The results are chrome, not a list, and the panel changes size: a page change.
-        What::Start => (format!("start{}", st.draft(Field::Search).is_empty()), String::new()),
-        What::Update => (format!("update{:?}", std::mem::discriminant(&st.update.stage)), String::new()),
-        What::Settings(p) => ("settings".into(), format!("{p:?}")),
-        w => (format!("{w:?}"), String::new()),
+        What::Start => (format!("start{}", st.draft(Field::Search).is_empty()), String::new(), 0),
+        What::Update => (format!("update{:?}", std::mem::discriminant(&st.update.stage)), String::new(), 0),
+        What::Settings(p) => ("settings".into(), format!("{p:?}"), Page::ALL.iter().position(|x| *x == *p).unwrap_or(0) as i32),
+        What::Quick(q) => (format!("{w:?}"), String::new(), i32::from(*q != Quick::Main)),
+        What::Welcome(n) => (format!("{w:?}"), String::new(), i32::from(*n)),
+        w => (format!("{w:?}"), String::new(), 0),
     };
-    Key { shell, content }
+    Key { shell, content, rank }
 }
 
 /// Size in units of the interface, before scaling.
@@ -256,5 +273,9 @@ mod tests {
         assert_eq!(change(&key(&st, &What::Quick(Quick::Main)), &key(&st, &What::Quick(Quick::Wifi))), Change::Page);
         assert_eq!(change(&key(&st, &What::Welcome(0)), &key(&st, &What::Welcome(1))), Change::Page);
         assert_eq!(change(&home, &key(&st, &What::Settings(Page::General))), Change::Page);
+        assert_eq!(direction(&home, &todo), 1);
+        assert_eq!(direction(&todo, &home), -1);
+        assert_eq!(direction(&key(&st, &What::Quick(Quick::Main)), &key(&st, &What::Quick(Quick::Wifi))), 1);
+        assert_eq!(direction(&key(&st, &What::Quick(Quick::Wifi)), &key(&st, &What::Quick(Quick::Main))), -1);
     }
 }
