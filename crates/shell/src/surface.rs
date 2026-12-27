@@ -328,7 +328,7 @@ impl Page {
 
     /// The list that was there fades (and optionally slides) out under the new one, then goes.
     fn retire(&mut self, cx: &Cx, old: Body, shift: (f32, f32)) -> Result<()> {
-        let out = cx.motion.content_out();
+        let out = cx.motion.content_in().max(cx.motion.content_out());
         if !out.is_zero() {
             if shift.0 != 0.0 {
                 go(&old.scroller, h!("Offset.X"), None, -shift.0, cx.motion.panel(), Duration::ZERO)?;
@@ -876,7 +876,7 @@ impl Surface {
         let sized = (px(r, cx.scale).w, px(r, cx.scale).h) != (self.page.size.w, self.page.size.h);
         if change == views::Change::Content {
             // The chrome is painted again where it stands; only the list slides and cross-fades.
-            let shift = if matches!(what, What::Settings(_)) { (0.0, 18.0 * cx.scale * dir as f32) } else { (32.0 * cx.scale * dir as f32, 0.0) };
+            let shift = if matches!(what, What::Settings(_)) { (0.0, 28.0 * cx.scale * dir as f32) } else { (64.0 * cx.scale * dir as f32, 0.0) };
             self.key = key;
             self.swapped = true;
             self.page.paint(cx, &self.glass, what, r, true, shift)?;
@@ -897,8 +897,8 @@ impl Surface {
                 next.ring = Some(f);
             }
             next.paint(cx, &self.glass, what, r, false, (0.0, 0.0))?;
-            let (out, into) = (cx.motion.content_out(), cx.motion.content_in());
-            let shift_x = 34.0 * cx.scale * dir as f32;
+            let (out, into) = (cx.motion.content_in(), cx.motion.content_in());
+            let shift_x = 56.0 * cx.scale * dir as f32;
             if !into.is_zero() {
                 if shift_x != 0.0 {
                     go(&next.stage, h!("Offset.X"), Some(shift_x), 0.0, cx.motion.panel(), Duration::ZERO)?;

@@ -107,21 +107,9 @@ pub fn draw(ui: &mut Ui) {
             list.cut_bottom(6.0);
         }
         let rows = rows(st, on);
-        if rows == 0 {
-            match on {
-                Tab::Stash => ui.empty(list, g::STASH, tr("Nothing here yet"), tr("What you copy waits here for you")),
-                Tab::Todo => ui.empty(list, g::TODO, tr("All done"), tr("Write down what you must not forget")),
-                Tab::Notes if st.notes_denied => {
-                    ui.empty(rect(list.x, list.y, list.w, list.h - 40.0), g::BELL, tr("Windows is not sharing notifications"), tr("Allow access in Windows settings"));
-                    let b = rect(list.cx() - 80.0, list.bottom() - 44.0, 160.0, 32.0);
-                    ui.button(b, None, tr("Open settings"), Kind::Normal, Act::Url("ms-settings:privacy-notifications".into()));
-                }
-                Tab::Notes => ui.empty(list, g::BELL, tr("No notifications"), tr("Enjoy the quiet")),
-            }
-        } else {
-            let extra = if on == Tab::Todo { 0.0 } else { 34.0 };
-            ui.out.body = Some((list, rows as f32 * row_height(on) + extra));
-        }
+        let extra = if on == Tab::Todo { 0.0 } else { 34.0 };
+        let total = if rows == 0 { list.h } else { rows as f32 * row_height(on) + extra };
+        ui.out.body = Some((list, total));
     }
     if h.calendar {
         calendar(ui, a);
@@ -282,6 +270,19 @@ pub fn body(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let Some(t) = tab(st) else { return };
     let mut a = ui.p.area();
+    if rows(st, t) == 0 {
+        match t {
+            Tab::Stash => ui.empty(a, g::STASH, tr("Nothing here yet"), tr("What you copy waits here for you")),
+            Tab::Todo => ui.empty(a, g::TODO, tr("All done"), tr("Write down what you must not forget")),
+            Tab::Notes if st.notes_denied => {
+                ui.empty(rect(a.x, a.y, a.w, a.h - 40.0), g::BELL, tr("Windows is not sharing notifications"), tr("Allow access in Windows settings"));
+                let b = rect(a.cx() - 80.0, a.bottom() - 44.0, 160.0, 32.0);
+                ui.button(b, None, tr("Open settings"), Kind::Normal, Act::Url("ms-settings:privacy-notifications".into()));
+            }
+            Tab::Notes => ui.empty(a, g::BELL, tr("No notifications"), tr("Enjoy the quiet")),
+        }
+        return;
+    }
     let h = row_height(t);
     match t {
         Tab::Stash => {

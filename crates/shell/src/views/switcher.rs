@@ -59,9 +59,10 @@ pub fn draw(ui: &mut Ui) {
         let id = st.owner.get(hwnd).cloned().unwrap_or_default();
         let (x, y) = cell(i, st.switch.len(), cols);
         let on = i == st.selected;
-        let pad = if on { 2.0 } else { 6.0 };
+        let pad = if on { 1.0 } else { 8.0 };
         let r = rect(left + x * w, a.y + y * h, w, h).inset(pad, pad);
         if on {
+            ui.p.fill(r, 16.0, c.accent.alpha(if c.dark { 0.16 } else { 0.12 }));
             ui.out.pills.push((r, 16.0));
             ui.out.ring = Some((r, 16.0));
         }
